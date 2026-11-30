@@ -4,7 +4,7 @@
 //* PURPOSE: GENERATE CUSTOMER BALANCE REPORT USING DFSORT
 //* AUTHOR: BLAKE MORGAN
 //* DATE: 2026-11-20
-//*********************************************************************          
+//*********************************************************************         
 //STEP10   EXEC PGM=SORT
 //SYSOUT   DD   SYSOUT=*
 //SORTIN   DD   DSN=&SYSUID..BANK.CUSTMAST,DISP=SHR
@@ -12,12 +12,12 @@
 //SYSIN    DD   *
   RECORD TYPE=F,LENGTH=200
   SORT FIELDS=(110,1,CH,A,1,12,CH,A)
-  OUTFIL FNAMES=RPTOUT,
+  OUTFIL FNAMES=RPTOUT,BLKCCT1,
   SECTIONS=(110,1,
   TRAILER3=(/,
   6:C'STATUS ',110,1,
   29:C'ACCOUNTS:',COUNT=(EDIT=(II,IIT)),
-  49:TOT=(100,5,PD,EDIT=(II,III,III,IIT.TTS),SIGNS=(,,,-)),/)),
+  49:TOT=(100,5,PD,EDIT=(II,III,III,IIT.TTS),SIGNS=(,,,-)))),
   TRAILER1=(/,
   49:18C'=',/,
   6:C'GRAND TOTAL',
