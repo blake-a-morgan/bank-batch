@@ -11,7 +11,7 @@ The project follows the patterns used in production mainframe shops: shared copy
 | Area | Tools |
 |---|---|
 | Language | Enterprise COBOL |
-| Job control | JCL, IDCAMS |
+| Job control | JCL, IDCAMS, DFSORT |
 | Data | VSAM KSDS, sequential (QSAM) files |
 | Platform | IBM z/OS (IBM Z Xplore) |
 | Tooling | VS Code, IBM Z Open Editor, Zowe CLI, Git |
@@ -26,7 +26,7 @@ The project follows the patterns used in production mainframe shops: shared copy
 - [x] **Load program written:** `CUSTLOAD` (sequential load into the KSDS)
 - [x] **Compile/link JCL, and run CUSTLOAD on z/OS:** `CUSTCMP` compiles and links `CUSTLOAD` then `CUSTRUN` loads the custin data into the CUSTMAST KSDS. `PRTCUST` dumps the output into a sysprint to verify data was successfully loaded.
 - [x] **Daily transaction update:** the `TRANREC` / `REJREC` copybooks, the `CUSTUPD` program (random-access VSAM update with 10 business rules and a reject file), and the `UPDCMP` / `UPDRUN` jobs. Verified against a 23-transaction test plan.
-- [ ] Customer report with control breaks and totals
+- [x] **Customer balance report:** `RPTSORT`, a single DFSORT step that sorts the KSDS by status and prints a paged report with headings, a control break on status, section totals and a grand total. Totals verified against values worked out by hand.
 - [ ] A single job stream: SORT, condition codes, GDGs
 - [ ] Automation with Zowe CLI
 
@@ -66,6 +66,14 @@ The project follows the patterns used in production mainframe shops: shared copy
                       RETURN-CODE: 0 / 4 / 16
 
  7. PRTCUST   dump again and compare against the expected results
+
+ 8. RPTSORT   EXEC PGM=SORT  (one step, no COBOL)
+              BANK.CUSTMAST ──SORT by status, account──► OUTFIL ──► RPTOUT
+              (SORTIN, KSDS read directly)                │     (132-column report)
+                                     HEADER2:  page headings
+                                     BUILD:    one detail line per customer
+                                     SECTIONS: break on status → TRAILER3 totals
+                                     TRAILER1: grand total
 ```
 
 ---
@@ -82,13 +90,16 @@ bank-batch/
 ├── data/
 │   ├── CUSTIN.txt      Sample customers (fixed-width, 136 bytes/record)
 │   └── TRANIN.txt      Test transactions (fixed-width, 41 bytes/record)
+├── docs/
+│   └── CUSTPRT-layout.txt  Report design: mock-up, column ruler, expected totals
 ├── jcl/
 │   ├── DEFCUST.JCL     Delete and redefine the customer master KSDS
 │   ├── CUSTCMP.JCL     Compile and link-edit CUSTLOAD
 │   ├── CUSTRUN.JCL     Run CUSTLOAD to load the KSDS
 │   ├── PRTCUST.JCL     Dump the KSDS contents for verification
 │   ├── UPDCMP.JCL      Compile and link-edit CUSTUPD
-│   └── UPDRUN.JCL      Run CUSTUPD to apply the day's transactions
+│   ├── UPDRUN.JCL      Run CUSTUPD to apply the day's transactions
+│   └── RPTSORT.JCL     Customer balance report (DFSORT OUTFIL)
 └── src/
     ├── CUSTLOAD.cbl    Load the KSDS from the seed file
     └── CUSTUPD.cbl     Apply transactions to the KSDS, write rejects
@@ -221,6 +232,36 @@ Every applied transaction also sets the last-activity date to the transaction's 
 
 `UPDCMP.JCL` is the same as `CUSTCMP.JCL`, but it compiles `CUSTUPD`.
 
+### `RPTSORT.JCL`: customer balance report
+
+A single **DFSORT** step that produces a paged, 132-column report with a **control break on account status**. There is no COBOL program: the sort reads the KSDS directly, and `OUTFIL` formats the output.
+
+The report was designed first as a mock-up with expected totals ([docs/CUSTPRT-layout.txt](docs/CUSTPRT-layout.txt)). Status was chosen as the break field because every test customer is in a different state, so a break on state would give one-customer groups and wouldn't test the break logic.
+
+**Fields used:** DFSORT doesn't read copybooks, so fields are given by position (offset + 1), length and format:
+
+| Field | Position | Length | Format | Used for |
+|---|---:|---:|---|---|
+| Account | 1 | 12 | `CH` | sort key (minor), detail |
+| Name | 13 | 30 | `CH` | detail |
+| State | 93 | 2 | `CH` | detail |
+| Balance | 100 | 5 | `PD` | detail (edited), section and grand totals |
+| Credit limit | 105 | 5 | `PD` | detail (edited) |
+| Status | 110 | 1 | `CH` | sort key (major), section break |
+| Last activity date | 119 | 8 | `CH` | detail, reformatted to `YYYY-MM-DD` |
+
+**How the control statements map to report logic**
+
+| Statement | What it does |
+|---|---|
+| `SORT FIELDS=(110,1,CH,A,1,12,CH,A)` | Orders the records by status, then account. A control break only works on sorted input. |
+| `HEADER2=(...)` | Run date, title, page number, column titles and underlines at the top of every page |
+| `BUILD=(...)` | Builds each detail line. `EDIT=(I,III,IIT.TTS),SIGNS=(,,,-)` turns a packed balance into `4,830.13` or `100.50-`. `132:X` pads every line to 132 so headings and trailers fit the record length. |
+| `SECTIONS=(110,1,TRAILER3=(...))` | Starts a new section when the status changes, and prints a `COUNT` and `TOT` of the balance at the end of each section, including the last one |
+| `TRAILER1=(...)` | Grand total count and balance once, at the end of the report |
+
+**COBOL or DFSORT?** A COBOL version of this report needs around 300 lines: print-line records, a line counter and page-overflow routine, accumulators, the break check, and special handling for the last group at end of file. DFSORT does all of that internally, from about 40 lines of control statements. The trade-off is flexibility. DFSORT can only print what is in the record, so the report shows status `A` rather than the word `ACTIVE`, and it can't print a line for a status that has no records (such as "closed: 0"). For a straight sort-and-total report like this one, DFSORT is the simpler and faster tool. COBOL is the better choice when the report needs business logic, lookups in other files, or calculations.
+
 ---
 
 ## Results
@@ -285,6 +326,34 @@ Customer master before and after, decoded from the `PRTCUST` hex dumps. All six 
 | Whitaker | 0.00 | 50.00 | C → **A** | `00 00 05 00 0C` |
 | Nair | 988.12 | −3,000.00 | A | `00 03 00 00 0D` |
 | Hayes | −1,200.00 | −1,235.00 | F | `00 01 23 50 0D` |
+
+### Customer balance report (`RPTSORT`)
+
+`RPTSORT` output (`CC 0000`), shown without the ASA carriage-control column. The section totals and the grand total match the values worked out by hand in the layout document: active 23,429.63 + frozen −1,235.00 = 22,194.63.
+
+```
+RUN DATE: 2026-11-30             BANK BATCH - CUSTOMER BALANCE REPORT                PAGE:    1
+
+ACCOUNT        NAME                             ST         BALANCE   CREDIT LIMIT     LAST ACT
+------------   ------------------------------   --   -------------   ------------   ----------
+000000100001   CHEN, MARGARET                   TX       4,830.13       10,000.00   2026-11-16
+000000100002   OKAFOR, DAVID R                  OR         100.50-       2,500.00   2026-11-16
+000000100003   MARTINEZ, SOFIA                  IL      21,650.00       50,000.00   2026-11-16
+000000100004   WHITAKER, JAMES T                OH          50.00        5,000.00   2026-11-16
+000000100005   NAIR, PRIYA                      CA       3,000.00-       3,000.00   2026-11-16
+
+     STATUS A               ACCOUNTS:     5             23,429.63
+
+000000100006   HAYES, ROBERT                    VT       1,235.00-       1,000.00   2026-11-16
+
+     STATUS F               ACCOUNTS:     1              1,235.00-
+
+
+                                                ==================
+     GRAND TOTAL            ACCOUNTS:     6             22,194.63
+
+                         *** END OF REPORT ***
+```
 
 ---
 
@@ -403,6 +472,9 @@ zowe zos-jobs submit local-file "jcl/UPDCMP.JCL" --view-all-spool-content
 zowe zos-jobs submit local-file "jcl/UPDRUN.JCL" --view-all-spool-content
 zowe zos-files view data-set "Z89616.BANK.TRANREJ"
 zowe zos-jobs submit local-file "jcl/PRTCUST.JCL" --view-all-spool-content
+
+# 8. Print the customer balance report (read-only, can be rerun at any time)
+zowe zos-jobs submit local-file "jcl/RPTSORT.JCL" --view-all-spool-content
 ```
 
 > **Rerunning the load:** run `DEFCUST` before `CUSTRUN`. `CUSTLOAD` opens the KSDS for `OUTPUT`, which expects an empty cluster.
