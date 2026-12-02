@@ -7,6 +7,6 @@
 //*********************************************************************
 //STEP10   EXEC PGM=IDCAMS
 //SYSPRINT DD   SYSOUT=*
-//SYSIN    DD    *
-    PRINT INDATASET(Z89616.BANK.CUSTMAST) DUMP
+//SYSIN    DD    *,SYMBOLS=JCLONLY
+    PRINT INDATASET(&SYSUID..BANK.CUSTMAST) DUMP
 /*

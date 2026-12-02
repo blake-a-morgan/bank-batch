@@ -8,13 +8,13 @@
 //*********************************************************************
 //STEP10 EXEC PGM=IDCAMS
 //SYSPRINT DD SYSOUT=*
-//SYSIN DD *
-  DELETE Z89616.BANK.CUSTMAST CLUSTER PURGE
+//SYSIN DD *,SYMBOLS=JCLONLY
+  DELETE &SYSUID..BANK.CUSTMAST CLUSTER PURGE
   IF LASTCC <= 8 THEN -
     DO
         SET MAXCC = 0
     END
-  DEFINE CLUSTER (NAME(Z89616.BANK.CUSTMAST) -
+  DEFINE CLUSTER (NAME(&SYSUID..BANK.CUSTMAST) -
          INDEXED                             -
          KEYS(12 0)                          -
          RECORDSIZE(200 200)                 -
@@ -23,8 +23,8 @@
          FREESPACE(20 10)                    -
           )                                  -
           INDEX                              -
-         (NAME(Z89616.BANK.CUSTMAST.INDEX))  -
+         (NAME(&SYSUID..BANK.CUSTMAST.INDEX))  -
          DATA                                -
-         (NAME(Z89616.BANK.CUSTMAST.DATA))
+         (NAME(&SYSUID..BANK.CUSTMAST.DATA))
 /*
 //

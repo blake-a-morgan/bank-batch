@@ -111,7 +111,7 @@ bank-batch/
 
 ### `DEFCUST.JCL`: define the customer master
 
-Runs **IDCAMS** to (re)create the KSDS `Z89616.BANK.CUSTMAST`.
+Runs **IDCAMS** to (re)create the KSDS `&SYSUID..BANK.CUSTMAST`.
 
 - **Safe to rerun.** The job deletes the cluster first. If the delete fails only because the file doesn't exist yet (condition code 8), the job resets `MAXCC` to 0, so the first run and every later run both end with `CC 0000`.
 - **Cluster attributes**
@@ -440,14 +440,14 @@ The six test customers in `data/CUSTIN.txt` cover a normal account, negative bal
 
 ## Running it
 
-Prerequisites: Zowe CLI configured with a z/OSMF profile for your z/OS system, and the libraries above allocated. Replace `Z89616` with your own high-level qualifier in `DEFCUST.JCL`, `PRTCUST.JCL` and the commands below. The other jobs use `&SYSUID`.
+Prerequisites: Zowe CLI configured with a z/OSMF profile for your z/OS system, and the libraries above allocated. All JCL uses `&SYSUID` for the high-level qualifier, so no edits are needed there. In the commands below, replace `YOURID` with your own user ID.
 
 ```powershell
 # 1. Upload source, copybooks and seed data
-zowe zos-files upload file-to-data-set "src/CUSTLOAD.cbl"     "Z89616.BANK.COBOL(CUSTLOAD)"
-zowe zos-files upload file-to-data-set "copybooks/CUSTIN.cpy"  "Z89616.BANK.COPYLIB(CUSTIN)"
-zowe zos-files upload file-to-data-set "copybooks/CUSTREC.cpy" "Z89616.BANK.COPYLIB(CUSTREC)"
-zowe zos-files upload file-to-data-set "data/CUSTIN.txt"       "Z89616.BANK.CUSTIN"
+zowe zos-files upload file-to-data-set "src/CUSTLOAD.cbl"     "YOURID.BANK.COBOL(CUSTLOAD)"
+zowe zos-files upload file-to-data-set "copybooks/CUSTIN.cpy"  "YOURID.BANK.COPYLIB(CUSTIN)"
+zowe zos-files upload file-to-data-set "copybooks/CUSTREC.cpy" "YOURID.BANK.COPYLIB(CUSTREC)"
+zowe zos-files upload file-to-data-set "data/CUSTIN.txt"       "YOURID.BANK.CUSTIN"
 
 # 2. Define (or redefine) the customer master KSDS
 zowe zos-jobs submit local-file "jcl/DEFCUST.JCL" --view-all-spool-content
@@ -462,15 +462,15 @@ zowe zos-jobs submit local-file "jcl/CUSTRUN.JCL" --view-all-spool-content
 zowe zos-jobs submit local-file "jcl/PRTCUST.JCL" --view-all-spool-content
 
 # 6. Upload the transaction program, copybooks and test transactions
-zowe zos-files upload file-to-data-set "src/CUSTUPD.cbl"       "Z89616.BANK.COBOL(CUSTUPD)"
-zowe zos-files upload file-to-data-set "copybooks/TRANREC.cpy" "Z89616.BANK.COPYLIB(TRANREC)"
-zowe zos-files upload file-to-data-set "copybooks/REJREC.cpy"  "Z89616.BANK.COPYLIB(REJREC)"
-zowe zos-files upload file-to-data-set "data/TRANIN.txt"       "Z89616.BANK.TRANIN"
+zowe zos-files upload file-to-data-set "src/CUSTUPD.cbl"       "YOURID.BANK.COBOL(CUSTUPD)"
+zowe zos-files upload file-to-data-set "copybooks/TRANREC.cpy" "YOURID.BANK.COPYLIB(TRANREC)"
+zowe zos-files upload file-to-data-set "copybooks/REJREC.cpy"  "YOURID.BANK.COPYLIB(REJREC)"
+zowe zos-files upload file-to-data-set "data/TRANIN.txt"       "YOURID.BANK.TRANIN"
 
 # 7. Compile CUSTUPD, apply the transactions, and verify
 zowe zos-jobs submit local-file "jcl/UPDCMP.JCL" --view-all-spool-content
 zowe zos-jobs submit local-file "jcl/UPDRUN.JCL" --view-all-spool-content
-zowe zos-files view data-set "Z89616.BANK.TRANREJ"
+zowe zos-files view data-set "YOURID.BANK.TRANREJ"
 zowe zos-jobs submit local-file "jcl/PRTCUST.JCL" --view-all-spool-content
 
 # 8. Print the customer balance report (read-only, can be rerun at any time)
