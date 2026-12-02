@@ -1,8 +1,8 @@
 # Bank Batch: Customer Master System on z/OS
 
-A mainframe batch system for a small retail bank, written in **Enterprise COBOL** and **JCL** and run on a real **IBM z/OS** system (IBM Z Xplore). It maintains a **VSAM KSDS** customer master file. Each night, a job stream loads, updates and reports on customer accounts.
+A mainframe batch system for a small retail bank, written in **Enterprise COBOL** and **JCL** and run on a real **IBM z/OS** system (IBM Z Xplore). It maintains a **VSAM KSDS** customer master file. Each night, a single job stream backs up the master, applies the day's transactions and prints a balance report, and each step runs only if the steps before it succeeded.
 
-The project follows the patterns used in production mainframe shops: shared copybooks, jobs that are safe to rerun, FILE STATUS checking on every I/O, and return codes that later job steps can act on.
+The project follows the patterns used in production mainframe shops: shared copybooks, jobs that are safe to rerun, FILE STATUS checking on every I/O, return codes that later job steps act on, generation data groups for backups, cataloged procedures, and a prepared restore job for when the nightly run fails.
 
 ---
 
@@ -11,8 +11,8 @@ The project follows the patterns used in production mainframe shops: shared copy
 | Area | Tools |
 |---|---|
 | Language | Enterprise COBOL |
-| Job control | JCL, IDCAMS, DFSORT |
-| Data | VSAM KSDS, sequential (QSAM) files |
+| Job control | JCL (IF/THEN/ELSE conditions, cataloged procedures, JCLLIB), IDCAMS, DFSORT, IEFBR14 |
+| Data | VSAM KSDS, sequential (QSAM) files, generation data groups (GDG) |
 | Platform | IBM z/OS (IBM Z Xplore) |
 | Tooling | VS Code, IBM Z Open Editor, Zowe CLI, Git |
 
@@ -27,7 +27,7 @@ The project follows the patterns used in production mainframe shops: shared copy
 - [x] **Compile/link JCL, and run CUSTLOAD on z/OS:** `CUSTCMP` compiles and links `CUSTLOAD` then `CUSTRUN` loads the custin data into the CUSTMAST KSDS. `PRTCUST` dumps the output into a sysprint to verify data was successfully loaded.
 - [x] **Daily transaction update:** the `TRANREC` / `REJREC` copybooks, the `CUSTUPD` program (random-access VSAM update with 10 business rules and a reject file), and the `UPDCMP` / `UPDRUN` jobs. Verified against a 23-transaction test plan.
 - [x] **Customer balance report:** `RPTSORT`, a single DFSORT step that sorts the KSDS by status and prints a paged report with headings, a control break on status, section totals and a grand total. Totals verified against values worked out by hand.
-- [ ] A single job stream: SORT, condition codes, GDGs
+- [x] **Nightly job stream:** `NIGHTLY` backs up the master to a GDG, clears the old reject file, runs the update and prints the report, with an `IF` condition on every step. The update and report steps are cataloged procedures (`UPDPROC`, `RPTPROC`), and the report layout is in a CNTL member. `RESTORE` puts the master back from the latest backup. Tested on a normal run, a forced update failure and a full restore.
 - [ ] Automation with Zowe CLI
 
 ---
@@ -76,6 +76,37 @@ The project follows the patterns used in production mainframe shops: shared copy
                                      TRAILER1: grand total
 ```
 
+### The nightly stream
+
+`DEFCUST` and `CUSTRUN` are one-time setup jobs: a real bank never rebuilds its master every night. The nightly run works on the existing master:
+
+```
+ NIGHTLY   JCLLIB ORDER=BANK.PROCLIB
+
+ STEP10  IDCAMS REPRO   BANK.CUSTMAST ──► BANK.CUSTMAST.BKUP(+1)   new GDG generation
+    │
+    │ IF STEP10.RC = 0
+    ▼
+ STEP20  IEFBR14        delete last night's BANK.TRANREJ
+    │
+    │ IF STEP10.RC = 0 & STEP20.RC = 0
+    ▼
+ STEP30  EXEC UPDPROC   CUSTUPD applies BANK.TRANIN to BANK.CUSTMAST     RC 0 / 4 / 16
+    │
+    │ IF STEP30.UPDATE.RC <= 4
+    ▼
+ STEP40  EXEC RPTPROC   DFSORT report, control statements from BANK.CNTL(CUSTRPT)
+
+ If STEP30 ends with RC 16, STEP40 is skipped and the stream stops.
+ An operator investigates, then runs RESTORE if needed:
+
+ RESTORE  STEP05  IDCAMS PRINT BKUP(0) COUNT(1)       does the backup exist and can it be read?
+             │ IF STEP05.RC = 0
+          STEP10  IDCAMS DELETE + DEFINE CUSTMAST     empty cluster
+             │ IF STEP10.RC = 0
+          STEP20  IDCAMS REPRO BKUP(0) ──► CUSTMAST   master is back to its state before the run
+```
+
 ---
 
 ## Repository layout
@@ -87,6 +118,8 @@ bank-batch/
 │   ├── CUSTIN.cpy      Seed input record (text layout)
 │   ├── TRANREC.cpy     Daily transaction record (41 bytes)
 │   └── REJREC.cpy      Rejected transaction record (86 bytes)
+├── cntl/
+│   └── CUSTRPT.TXT     DFSORT control statements for the balance report
 ├── data/
 │   ├── CUSTIN.txt      Sample customers (fixed-width, 136 bytes/record)
 │   └── TRANIN.txt      Test transactions (fixed-width, 41 bytes/record)
@@ -99,7 +132,13 @@ bank-batch/
 │   ├── PRTCUST.JCL     Dump the KSDS contents for verification
 │   ├── UPDCMP.JCL      Compile and link-edit CUSTUPD
 │   ├── UPDRUN.JCL      Run CUSTUPD to apply the day's transactions
-│   └── RPTSORT.JCL     Customer balance report (DFSORT OUTFIL)
+│   ├── RPTSORT.JCL     Customer balance report (DFSORT OUTFIL)
+│   ├── DEFGDG.JCL      Define the GDG base for the master backups
+│   ├── NIGHTLY.JCL     Nightly stream: backup, cleanup, update, report
+│   └── RESTORE.JCL     Restore the master from the latest backup
+├── proc/
+│   ├── UPDPROC.JCL     Cataloged procedure: the CUSTUPD step
+│   └── RPTPROC.JCL     Cataloged procedure: the report step
 └── src/
     ├── CUSTLOAD.cbl    Load the KSDS from the seed file
     └── CUSTUPD.cbl     Apply transactions to the KSDS, write rejects
@@ -262,6 +301,60 @@ The report was designed first as a mock-up with expected totals ([docs/CUSTPRT-l
 
 **COBOL or DFSORT?** A COBOL version of this report needs around 300 lines: print-line records, a line counter and page-overflow routine, accumulators, the break check, and special handling for the last group at end of file. DFSORT does all of that internally, from about 40 lines of control statements. The trade-off is flexibility. DFSORT can only print what is in the record, so the report shows status `A` rather than the word `ACTIVE`, and it can't print a line for a status that has no records (such as "closed: 0"). For a straight sort-and-total report like this one, DFSORT is the simpler and faster tool. COBOL is the better choice when the report needs business logic, lookups in other files, or calculations.
 
+### `NIGHTLY.JCL`: the nightly job stream
+
+One job with four steps. By default, z/OS runs every later step even after an earlier step returns RC 16, so without conditions a failed update would still print a report of half-updated data. Each step therefore runs only inside an `IF` block:
+
+| Step | Program | What it does | Runs if | Why |
+|---|---|---|---|---|
+| `STEP10` | IDCAMS | `REPRO` the master to `BANK.CUSTMAST.BKUP(+1)` | always | Take a copy *before* anything changes the master |
+| `STEP20` | IEFBR14 | Delete last night's `BANK.TRANREJ` | `STEP10.RC = 0` | Nothing changes until the backup exists |
+| `STEP30` | `UPDPROC` (CUSTUPD) | Apply the day's transactions | `STEP10.RC = 0 & STEP20.RC = 0` | Never update without a backup |
+| `STEP40` | `RPTPROC` (DFSORT) | Print the balance report | `STEP30.UPDATE.RC <= 4` | RC 4 (some rejects) is a normal business day; RC 16 means the master can't be trusted |
+
+**Design points**
+
+- **Why a backup at all.** CUSTUPD rewrites records in place. If it fails halfway, some customers have tonight's transactions and some don't, and simply rerunning would post the same transactions twice. The backup gives a known starting point to go back to.
+- **`IF/THEN/ENDIF` rather than `COND=`.** `COND` lists the condition under which a step is *skipped*, which reads as a double negative. `IF` says when a step *runs*, so each line can be checked directly against the design table above.
+- **`DISP=OLD` on the master during the backup** gives the job exclusive use, so nothing else can change the master while it is being copied.
+- **The backup and the update are in the same job.** JCL can only test return codes, not dates. Because the backup step is in the same job, `STEP10.RC = 0` also proves the backup was taken tonight.
+- **`STEP30.UPDATE.RC`:** when a step runs a procedure, the condition names both the job step and the procedure step.
+- **On failure, the stream stops and a person decides.** A restore can put the data back, but only a person can find out *why* the update failed. Rerunning before that is fixed would probably fail the same way. The operator has a prepared `RESTORE` job ready for that decision.
+
+### `DEFGDG.JCL`: backup generations
+
+A one-time IDCAMS job that defines the **generation data group** base `BANK.CUSTMAST.BKUP`. Each NIGHTLY run writes a new generation with `BKUP(+1)`, so a backup never replaces the previous one, and no delete step is needed before it.
+
+| Parameter | Meaning |
+|---|---|
+| `LIMIT(7)` | Keep the last 7 backups. When an 8th is created, the oldest is removed automatically. |
+| `NOEMPTY` | When the limit is reached, remove only the oldest generation (`EMPTY` would remove all of them) |
+| `SCRATCH` | Delete the removed generation from disk, not just from the catalog |
+
+`BKUP(0)` is the most recent generation, `BKUP(-1)` the one before it, and so on. The SYSIN uses `SYMBOLS=JCLONLY`, so `&SYSUID` also works inside the IDCAMS commands.
+
+### `RESTORE.JCL`: put the master back
+
+The prepared job for an operator to run after NIGHTLY fails in the update step. It restores `BKUP(0)`, the copy that the failed run took just before its update.
+
+| Step | What it does | Runs if |
+|---|---|---|
+| `STEP05` | `PRINT INFILE(...) COUNT(1)`: read one record of the backup | always |
+| `STEP10` | `DELETE` and `DEFINE` the master cluster, empty | `STEP05.RC = 0` |
+| `STEP20` | `REPRO` from `BKUP(0)` into the master | `STEP10.RC = 0` |
+
+- **Check the backup before deleting anything.** If the backup were missing, a restore that deleted the master first would leave the bank with an empty master and nothing to restore. STEP05 fails first instead (a JCL error if the backup is missing, RC 4 if it is empty), and the master is never touched.
+- **Delete and define rather than `REPRO REPLACE`.** Copying into a non-empty KSDS causes duplicate-key errors, and `REPLACE` would leave any records that were added after the backup. An empty cluster makes the master match the backup exactly.
+- **Two IDCAMS steps rather than one.** The system allocates a step's DD statements when the step starts. STEP20's `CUSTMAST` DD has to refer to the newly defined cluster, so it must be in a step that starts after the define.
+
+### Procedures and control statements: `UPDPROC`, `RPTPROC`, `CUSTRPT`
+
+The update and report steps are stored once, as **cataloged procedures** in `BANK.PROCLIB`. NIGHTLY finds them through `JCLLIB ORDER=` and runs each with one line (`EXEC UPDPROC`). In the job output, the expanded procedure statements are marked `XX`.
+
+The DFSORT control statements are no longer in-stream data. They are in the member `BANK.CNTL(CUSTRPT)`, and `RPTPROC` points `SYSIN` at it. The report layout can then be changed without editing any JCL.
+
+`UPDRUN` and `RPTSORT` are the standalone jobs from the earlier steps of the project, kept with their JCL inline as originally written. `NIGHTLY` is the production version of the same steps. The duplication showed why procedures matter: during development, one copy of the report statements lost a blank line that the other copy still had, so the same report printed differently depending on the job.
+
 ---
 
 ## Results
@@ -348,12 +441,47 @@ ACCOUNT        NAME                             ST         BALANCE   CREDIT LIMI
 
      STATUS F               ACCOUNTS:     1              1,235.00-
 
-
                                                 ==================
      GRAND TOTAL            ACCOUNTS:     6             22,194.63
 
                          *** END OF REPORT ***
 ```
+
+`OUTFIL` normally starts `TRAILER1` on a new page (carriage control `1`). `BLKCCT1` keeps the grand total on the same page as the details.
+
+### Nightly stream (`NIGHTLY`)
+
+Each run was started from a freshly loaded master (`DEFCUST`, then `CUSTRUN`), so the results can be compared with the standalone jobs.
+
+**Normal run:** all four steps ran, and the job ended with `CC 0004` (the highest step return code):
+
+```
+IEF142I NIGHTLY STEP10 - STEP WAS EXECUTED - COND CODE 0000
+IEF142I NIGHTLY STEP20 - STEP WAS EXECUTED - COND CODE 0000
+IEF142I NIGHTLY UPDATE STEP30 - STEP WAS EXECUTED - COND CODE 0004
+IEF142I NIGHTLY REPORT STEP40 - STEP WAS EXECUTED - COND CODE 0000
+```
+
+The update counts (23 read, 11 applied, 12 rejected) and the report's grand total (22,194.63) are the same as for `UPDRUN` and `RPTSORT`. They are also the same before and after the steps were moved into procedures.
+
+**Forced update failure:** for this test, the update's `CUSTMAST` DD was pointed at the sequential seed file instead of the KSDS. CUSTUPD failed to open it (file status `37`), ended with RC 16, and the report step was skipped:
+
+```
+IEC161I 076-002,NIGHTLY,STEP30,CUSTMAST,,,Z89616.BANK.CUSTIN
+IEF142I NIGHTLY STEP30 - STEP WAS EXECUTED - COND CODE 0016
+IEF206I NIGHTLY STEP40 - STEP WAS NOT RUN BECAUSE OF CONDITIONAL EXPRESSION ON STATEMENT 19
+```
+
+**Restore:** NIGHTLY was run a second time on an already-updated master, which posted the same transactions twice. `RESTORE` (all three steps `CC 0000`) then brought the master back from that run's backup:
+
+| | Before the run | After the run | After `RESTORE` |
+|---|---:|---:|---:|
+| Chen | 4,830.13 | −9,695.18 | 4,830.13 |
+| Okafor | −100.50 | −125.50 | −100.50 |
+| Martinez | 21,650.00 | 21,720.00 | 21,650.00 |
+| Whitaker | 50.00 | 200.00 | 50.00 |
+| Hayes | −1,235.00 | −1,270.00 | −1,235.00 |
+| **Grand total** | **22,194.63** | **7,829.32** | **22,194.63** |
 
 ---
 
@@ -364,11 +492,15 @@ ACCOUNT        NAME                             ST         BALANCE   CREDIT LIMI
 | `BANK.COBOL` | PDSE | FB | 80 | 27920 | COBOL source |
 | `BANK.COPYLIB` | PDSE | FB | 80 | 27920 | Copybooks |
 | `BANK.JCL` | PDSE | FB | 80 | 27920 | JCL |
+| `BANK.PROCLIB` | PDSE | FB | 80 | 27920 | Cataloged procedures (`UPDPROC`, `RPTPROC`) |
+| `BANK.CNTL` | PDSE | FB | 80 | 27920 | Control statements (`CUSTRPT`) |
 | `BANK.LOADLIB` | PDSE | U | 0 | 32760 | Program objects (Enterprise COBOL V5+ requires PDSE) |
 | `BANK.CUSTIN` | PS | FB | 136 | 27880 | Seed input data |
 | `BANK.CUSTMAST` | VSAM KSDS | | 200 | | Customer master |
 | `BANK.TRANIN` | PS | FB | 41 | 27962 | Daily transactions |
-| `BANK.TRANREJ` | PS | FB | 86 | 27950 | Rejected transactions (created by `UPDRUN`) |
+| `BANK.TRANREJ` | PS | FB | 86 | 27950 | Rejected transactions (created by `UPDRUN` / `NIGHTLY`) |
+| `BANK.CUSTMAST.BKUP` | GDG base | | | | Up to 7 nightly backups of the master |
+| `BANK.CUSTMAST.BKUP.GnnnnV00` | PS | FB | 200 | 27800 | One backup generation (created by `NIGHTLY`) |
 
 Block sizes are the largest multiple of LRECL that fits in a 3390 half-track (27998 bytes).
 
@@ -475,11 +607,26 @@ zowe zos-jobs submit local-file "jcl/PRTCUST.JCL" --view-all-spool-content
 
 # 8. Print the customer balance report (read-only, can be rerun at any time)
 zowe zos-jobs submit local-file "jcl/RPTSORT.JCL" --view-all-spool-content
+
+# 9. Set up the nightly stream: procedures, report statements, backup GDG (one time)
+zowe zos-files upload file-to-data-set "proc/UPDPROC.JCL"  "YOURID.BANK.PROCLIB(UPDPROC)"
+zowe zos-files upload file-to-data-set "proc/RPTPROC.JCL"  "YOURID.BANK.PROCLIB(RPTPROC)"
+zowe zos-files upload file-to-data-set "cntl/CUSTRPT.TXT"  "YOURID.BANK.CNTL(CUSTRPT)"
+zowe zos-jobs submit local-file "jcl/DEFGDG.JCL" --view-all-spool-content
+
+# 10. Run the nightly stream
+zowe zos-jobs submit local-file "jcl/NIGHTLY.JCL" --view-all-spool-content
+zowe zos-files list data-set "YOURID.BANK.CUSTMAST.BKUP.*"
+
+# Only if NIGHTLY fails in STEP30: restore the master from the latest backup
+zowe zos-jobs submit local-file "jcl/RESTORE.JCL" --view-all-spool-content
 ```
 
 > **Rerunning the load:** run `DEFCUST` before `CUSTRUN`. `CUSTLOAD` opens the KSDS for `OUTPUT`, which expects an empty cluster.
 >
-> **Rerunning the update:** run `DEFCUST`, then `CUSTRUN`, then `UPDRUN`. Applying the same transactions twice to the same master would post them twice (for example, a second +$500 deposit).
+> **Rerunning the update:** run `DEFCUST`, then `CUSTRUN`, then `UPDRUN` or `NIGHTLY`. Applying the same transactions twice to the same master would post them twice (for example, a second +$500 deposit).
+>
+> **Updating a procedure or the report layout:** edit the local file, then upload it again. Jobs read `BANK.PROCLIB` and `BANK.CNTL` on the mainframe, not the local copies.
 
 ---
 
