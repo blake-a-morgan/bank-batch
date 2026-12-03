@@ -14,6 +14,7 @@ The project follows the patterns used in production mainframe shops: shared copy
 | Job control | JCL (IF/THEN/ELSE conditions, cataloged procedures, JCLLIB), IDCAMS, DFSORT, IEFBR14 |
 | Data | VSAM KSDS, sequential (QSAM) files, generation data groups (GDG) |
 | Platform | IBM z/OS (IBM Z Xplore) |
+| Automation | PowerShell scripts driving Zowe CLI (submit, wait, parse return codes, download output, check results) |
 | Tooling | VS Code, IBM Z Open Editor, Zowe CLI, Git |
 
 ---
@@ -28,7 +29,7 @@ The project follows the patterns used in production mainframe shops: shared copy
 - [x] **Daily transaction update:** the `TRANREC` / `REJREC` copybooks, the `CUSTUPD` program (random-access VSAM update with 10 business rules and a reject file), and the `UPDCMP` / `UPDRUN` jobs. Verified against a 23-transaction test plan.
 - [x] **Customer balance report:** `RPTSORT`, a single DFSORT step that sorts the KSDS by status and prints a paged report with headings, a control break on status, section totals and a grand total. Totals verified against values worked out by hand.
 - [x] **Nightly job stream:** `NIGHTLY` backs up the master to a GDG, clears the old reject file, runs the update and prints the report, with an `IF` condition on every step. The update and report steps are cataloged procedures (`UPDPROC`, `RPTPROC`), and the report layout is in a CNTL member. `RESTORE` puts the master back from the latest backup. Tested on a normal run, a forced update failure and a full restore.
-- [ ] Automation with Zowe CLI
+- [x] **Automation with Zowe CLI:** PowerShell scripts that take the place of a job scheduler. `run-nightly.ps1` runs the stream, decides on the return code, saves the report and rejects locally, and ends with an exit code. `test-e2e.ps1` is an automated end-to-end test: it rebuilds the master, runs the whole batch cycle on z/OS and checks the business results.
 
 ---
 
@@ -139,10 +140,16 @@ bank-batch/
 ├── proc/
 │   ├── UPDPROC.JCL     Cataloged procedure: the CUSTUPD step
 │   └── RPTPROC.JCL     Cataloged procedure: the report step
+├── scripts/
+│   ├── BankJobs.ps1    Submit-BankJob: submit, wait, return the RC as a number
+│   ├── run-nightly.ps1 Run NIGHTLY, save the output, exit 0 or 1
+│   └── test-e2e.ps1    Automated end-to-end test of the full batch cycle
 └── src/
     ├── CUSTLOAD.cbl    Load the KSDS from the seed file
     └── CUSTUPD.cbl     Apply transactions to the KSDS, write rejects
 ```
+
+Downloaded job output goes to `output/`, which is listed in `.gitignore`: it holds run results, not source.
 
 ---
 
@@ -355,6 +362,50 @@ The DFSORT control statements are no longer in-stream data. They are in the memb
 
 `UPDRUN` and `RPTSORT` are the standalone jobs from the earlier steps of the project, kept with their JCL inline as originally written. `NIGHTLY` is the production version of the same steps. The duplication showed why procedures matter: during development, one copy of the report statements lost a blank line that the other copy still had, so the same report printed differently depending on the job.
 
+### Automation scripts (`scripts/`)
+
+Z Xplore has no job scheduler (such as Control-M or TWS), so PowerShell scripts take its place. They do what a scheduler does: submit a job, wait for it to finish, read the return code, and decide what happens next.
+
+**`BankJobs.ps1`: `Submit-BankJob`.** The building block the other scripts use. It submits a JCL file with `zowe zos-jobs submit local-file --wait-for-output --rfj` and converts the JSON result into a PowerShell object.
+
+Zowe reports the return code as **text**, not as a number, and its form depends on how the job ended:
+
+| How the job ended | `retcode` from Zowe | `Rc` returned by the function |
+|---|---|---|
+| Normally | `CC 0000`, `CC 0004`, `CC 0016` | `0`, `4`, `16` |
+| JCL error | `JCL ERROR` | `$null` |
+| Abend | `ABEND S806`, `ABEND S0C7` | `$null` |
+
+The function only converts the normal `CC nnnn` form into a number, using `-match '^CC (\d{4})$'`. Everything else becomes `$null`, so an abend can never be mistaken for a good return code. Callers check `$null -ne $r.Rc` before any numeric comparison, because in PowerShell `$null -le 4` is True. This was tested with a job that abended with S806: the function returned `$null`.
+
+**`run-nightly.ps1`: run the nightly stream.**
+
+| NIGHTLY result | Action | Exit code |
+|---|---|---|
+| RC 0 | Download the output and reject file: "all transactions applied" | 0 |
+| RC 4 | Download the output and reject file: "review the rejects" | 0 |
+| anything else, including an abend | Download the output to investigate: "consider running RESTORE" | 1 |
+
+The script's **exit code** is the same idea as a step's return code, one level up: a scheduler, a CI pipeline or another script reads `$LASTEXITCODE` rather than the messages. The reject file is downloaded only on success: if the update never ran, `BANK.TRANREJ` would be last night's file. Zowe saves each run's spool under its own job ID (`output/JOBnnnnn/UPDATE/STEP30/SYSOUT.txt`), so earlier results are never overwritten.
+
+**`test-e2e.ps1`: automated end-to-end test.** A return code only says that a job ran. This test also checks **what it produced**:
+
+1. `DEFCUST` must end with RC 0, then `CUSTRUN` with RC 0, then `NIGHTLY` with **exactly** RC 4. The 23 test transactions are designed to produce rejects, so RC 0 would also be a failure. The test stops at the first wrong return code.
+2. Download the output, then check the results:
+
+   | Check | Where |
+   |---|---|
+   | `RECORDS APPLIED: 00011` | CUSTUPD SYSOUT |
+   | `RECORDS REJECTED: 00012` | CUSTUPD SYSOUT |
+   | Exactly 12 records | the downloaded reject file |
+   | Grand total `22,194.63` | the report (`RPTOUT`) |
+
+3. Print `PASS` or `FAIL` for every check. All checks always run, so one run shows every failure. The test ends with exit code 0 only if all of them passed.
+
+The test resets the master every time, which is what makes it repeatable: each run starts from the same known data. Text checks use `Select-String -SimpleMatch`, because in a regular expression the `.` in `22,194.63` would match any character.
+
+**Limitation:** the test runs the members that are **on the mainframe**. After changing a program, procedure or the CNTL member, upload it (and recompile programs) before running the test, or it will test the old version.
+
 ---
 
 ## Results
@@ -482,6 +533,26 @@ IEF206I NIGHTLY STEP40 - STEP WAS NOT RUN BECAUSE OF CONDITIONAL EXPRESSION ON S
 | Whitaker | 50.00 | 200.00 | 50.00 |
 | Hayes | −1,235.00 | −1,270.00 | −1,235.00 |
 | **Grand total** | **22,194.63** | **7,829.32** | **22,194.63** |
+
+### Automated test (`test-e2e.ps1`)
+
+One command runs the full cycle on z/OS and checks the results. Output (job IDs vary):
+
+```
+Your result for DEFCUST JOBnnnnn is CC 0000
+Customer master defined successfully
+Your result for CUSTRUN JOBnnnnn is CC 0000
+Masterfile loaded data successfully
+Your result for NIGHTLY JOBnnnnn is CC 0004
+NIGHTLY got a RC 4. Downloading the output into your output folder
+PASS  11 transactions applied
+PASS  12 transactions rejected
+PASS  12 records in TRANREJ
+PASS  Report grand total 22,194.63
+ALL CHECKS PASSED
+```
+
+Exit code `0`.
 
 ---
 
@@ -620,6 +691,20 @@ zowe zos-files list data-set "YOURID.BANK.CUSTMAST.BKUP.*"
 
 # Only if NIGHTLY fails in STEP30: restore the master from the latest backup
 zowe zos-jobs submit local-file "jcl/RESTORE.JCL" --view-all-spool-content
+```
+
+### With the scripts
+
+Once everything above has been uploaded and compiled, the scripts replace the manual submits. First set `$hlq` at the top of `run-nightly.ps1` and `test-e2e.ps1` to your own user ID. The scripts work out their other paths from their own location, so they can be started from any folder.
+
+```powershell
+# Run the nightly stream; output goes to output\
+.\scripts\run-nightly.ps1
+$LASTEXITCODE          # 0 = completed (RC 0 or 4), 1 = failed
+
+# Automated end-to-end test (resets the master: DEFCUST, CUSTRUN, NIGHTLY, then checks)
+.\scripts\test-e2e.ps1
+$LASTEXITCODE          # 0 = all checks passed
 ```
 
 > **Rerunning the load:** run `DEFCUST` before `CUSTRUN`. `CUSTLOAD` opens the KSDS for `OUTPUT`, which expects an empty cluster.
